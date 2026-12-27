@@ -8,28 +8,34 @@ permissions:
 jobs:
   benchmark:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 4
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - name: Measure GraphQL
+      - name: Measure 100 repository batches
         shell: bash
         run: |
           python3 - <<'PY'
-          import json, os, time, statistics, urllib.request
-          q = """query { user(login:"maity23himadri") { repositories(first:100, privacy:PUBLIC, ownerAffiliations:[OWNER]) { totalCount nodes { id name isPrivate stargazerCount forkCount pushedAt } pageInfo { hasNextPage } } } rateLimit { cost remaining limit } }"""
-          times = []
-          for _ in range(5):
-              req = urllib.request.Request("https://api.github.com/graphql", data=json.dumps({"query":q}).encode(), headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Content-Type":"application/json","User-Agent":"Xeodex-benchmark"}, method="POST")
-              t = time.perf_counter()
-              with urllib.request.urlopen(req, timeout=20) as r:
-                  payload = json.load(r)
-              elapsed = time.perf_counter()-t
-              if payload.get("errors"):
-                  raise RuntimeError("GraphQL returned errors: "+str([e.get("type", "unknown") for e in payload["errors"]]))
-              data = payload["data"]
-              repos = data["user"]["repositories"]
-              times.append(elapsed)
-              print(json.dumps({"elapsed_s":round(elapsed,4),"repositories_returned":len(repos["nodes"]),"total_count":repos["totalCount"],"has_next_page":repos["pageInfo"]["hasNextPage"],"rate_limit":data["rateLimit"]}),flush=True)
-          print(json.dumps({"median_seconds":round(statistics.median(times),4),"runs":len(times)}),flush=True)
+          import json, os, statistics, time, urllib.request
+          fields = "id nameWithOwner stargazerCount forkCount pushedAt"
+          detail = fields + ' issues(states:[CLOSED],first:1){totalCount} pullRequests(states:[MERGED],first:1){totalCount} releases(first:1){totalCount} defaultBranchRef { target { ... on Commit { history(first:1,since:"2026-11-27T00:00:00Z",until:"2026-12-27T00:00:00Z"){totalCount} } } }'
+          for label, selection in [("metadata",fields),("activity",detail)]:
+              times=[]
+              q='query { search(query:"stars:>1000 is:public",type:REPOSITORY,first:100) { nodes { ... on Repository { '+selection+' } } } rateLimit { cost remaining limit } }'
+              for _ in range(3):
+                  req=urllib.request.Request("https://api.github.com/graphql",data=json.dumps({"query":q}).encode(),headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Content-Type":"application/json","User-Agent":"Xeodex-benchmark"},method="POST")
+                  t=time.perf_counter()
+                  with urllib.request.urlopen(req,timeout=45) as r:
+                      raw=r.read()
+                  data=json.loads(raw)
+                  elapsed=time.perf_counter()-t
+                  if data.get("errors"):
+                      raise RuntimeError("GraphQL returned errors: "+str([e.get("message","unknown")[:250] for e in data["errors"]]))
+                  result=data["data"]
+                  nodes=result["search"]["nodes"]
+                  n=sum(bool(x and x.get("id")) for x in nodes)
+                  times.append(elapsed)
+                  print(json.dumps({"case":label,"elapsed_s":round(elapsed,4),"repos":n,"bytes":len(raw),"rate_limit":result["rateLimit"]}),flush=True)
+                  time.sleep(1)
+              print(json.dumps({"case":label,"median_seconds":round(statistics.median(times),4),"runs":len(times)}),flush=True)
           PY
